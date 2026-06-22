@@ -129,3 +129,160 @@ class ClashAPI:
         PUT /proxies/{group_name}  body: {"name": "节点名"}
         """
         return self._put(f"/proxies/{group_name}", {"name": proxy_name})
+
+
+# === Switcher ===
+def find_fastest(api: ClashAPI, group_name: str) -> tuple[str | None, int | None, list[tuple[str, int]]]:
+    """
+    测速当前组所有节点，返回 (最快节点名, 延迟, 全部可用结果)
+    过滤 dead 节点（> DEAD_THRESHOLD 或超时）
+    """
+    nodes = api.get_group_nodes(group_name)
+    if not nodes:
+        log(f"  └ 组 [{group_name}] 无节点")
+        return None, None, []
+
+    log(f"  ├ 测速 [{group_name}] 共 {len(nodes)} 个节点...")
+
+    all_results: list[tuple[str, int | None]] = []
+    for i, node in enumerate(nodes):
+        delay = api.test_delay(node)
+        status = "✓" if delay is not None and delay < SLOW_THRESHOLD else \
+                 "⚠" if delay is not None and delay < DEAD_THRESHOLD else "✗"
+        log(f"  │ [{i+1}/{len(nodes)}] {node} → {format_delay(delay)} {status}")
+        all_results.append((node, delay))
+
+    # 过滤可用节点：非超时 + 延迟 < DEAD_THRESHOLD
+    alive = [(n, d) for n, d in all_results if d is not None and d < DEAD_THRESHOLD]
+    if not alive:
+        return None, None, all_results  # type: ignore
+
+    alive.sort(key=lambda x: x[1])
+    best_name, best_delay = alive[0]
+    return best_name, best_delay, all_results  # type: ignore
+
+
+def try_switch(api: ClashAPI, group_name: str, current: str) -> str | None:
+    """
+    测速并切换。返回新节点名（或 None 表未切换）。
+    """
+    best_name, best_delay, results = find_fastest(api, group_name)
+    alive_count = sum(1 for _, d in results if d is not None and d < DEAD_THRESHOLD)
+
+    if best_name is None:
+        log(f"  └ ❌ 无可用节点 ({alive_count}/{len(results)} 存活)")
+        return None
+
+    if best_name == current:
+        log(f"  └ ✓ 当前已是最优: {best_name} ({best_delay}ms) [{alive_count}/{len(results)} 存活]")
+        return None
+
+    log(f"  └ 🔄 切换: {current} → {best_name} ({best_delay}ms) [{alive_count}/{len(results)} 存活]")
+    api.switch_proxy(group_name, best_name)
+    return best_name
+
+
+# === Monitor ===
+def find_selectable_groups(api: ClashAPI) -> list[str]:
+    """找到所有可切换的代理组"""
+    groups = api.get_proxy_groups()
+    selectable = []
+    for g in groups:
+        gtype = g.get("type", "")
+        if gtype in ("Selector", "URLTest", "Fallback"):
+            selectable.append(g["name"])
+    return selectable
+
+
+def main():
+    """主循环"""
+    api = ClashAPI(API_BASE, API_SECRET)
+
+    running = True
+
+    def handle_exit(signum, frame):
+        nonlocal running
+        running = False
+        log("收到退出信号，停止监控...")
+
+    signal.signal(signal.SIGINT, handle_exit)
+
+    log("══════════════════════════════════════")
+    log("Proxy Watchdog 启动")
+    log(f"慢阈值: {SLOW_THRESHOLD}ms | 死阈值: {DEAD_THRESHOLD}ms | 间隔: {CHECK_INTERVAL}s")
+    log(f"API: {API_BASE} | 测速URL: {TEST_URL}")
+    log("仅全局模式生效，Ctrl+C 退出")
+    log("══════════════════════════════════════")
+
+    # 首次检测：列出可切换组
+    try:
+        selectable = find_selectable_groups(api)
+        log(f"发现 {len(selectable)} 个可切换代理组: {selectable}")
+    except Exception as e:
+        log(f"⚠ 启动时获取代理组失败: {e}")
+        selectable = []
+
+    last_mode = None
+
+    while running:
+        try:
+            # 1. 检查是否全局模式
+            mode = api.get_mode()
+            if mode != last_mode:
+                log(f"模式变更: {last_mode} → {mode}")
+                last_mode = mode
+
+            if mode != "global":
+                log(f"非全局模式 ({mode})，跳过检测")
+                time.sleep(CHECK_INTERVAL)
+                continue
+
+            # 2. 刷新可切换组列表（订阅更新时组可能变化）
+            selectable = find_selectable_groups(api)
+
+            if not selectable:
+                log("无可用代理组，跳过")
+                time.sleep(CHECK_INTERVAL)
+                continue
+
+            # 3. 检查每个组的当前节点延迟
+            slow_groups: list[tuple[str, str, int | None]] = []  # (组名, 当前节点, 延迟)
+
+            for group_name in selectable:
+                current = api.get_current_proxy(group_name)
+                if not current:
+                    continue
+                delay = api.get_proxy_delay(current)
+                if delay is None or delay >= SLOW_THRESHOLD:
+                    slow_groups.append((group_name, current, delay))
+
+            # 4. 全部正常 — 只打印一行
+            if not slow_groups:
+                # 打印第一个组的当前状态代表
+                g = selectable[0]
+                cur = api.get_current_proxy(g)
+                d = api.get_proxy_delay(cur)
+                log(f"[{g}] {cur} ({format_delay(d)}) ✓")
+                time.sleep(CHECK_INTERVAL)
+                continue
+
+            # 5. 有慢组 — 触发测速和切换
+            for group_name, current, delay in slow_groups:
+                log(f"[{group_name}] {current} ({format_delay(delay)}) ⚠ 超阈值，开始测速...")
+                try_switch(api, group_name, current)
+
+            time.sleep(CHECK_INTERVAL)
+
+        except requests.exceptions.ConnectionError:
+            log("⚠ API 连接失败，重试中...")
+            time.sleep(CHECK_INTERVAL)
+        except requests.exceptions.Timeout:
+            log("⚠ API 超时，重试中...")
+            time.sleep(CHECK_INTERVAL)
+        except Exception as e:
+            log(f"⚠ 错误: {type(e).__name__}: {e}")
+            time.sleep(CHECK_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
