@@ -12,6 +12,12 @@ from datetime import datetime
 
 import requests
 
+# === Windows 编码修复 ===
+if sys.platform == "win32":
+    import io
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
 # === Config ===
 API_BASE = "http://127.0.0.1:9097"
 API_SECRET = "set-your-secret"
