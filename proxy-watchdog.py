@@ -40,8 +40,9 @@ def format_delay(delay: int | None) -> str:
 class ClashAPI:
     """封装 Clash Verge REST API 调用"""
 
-    def __init__(self, base_url: str, secret: str):
+    def __init__(self, base_url: str, secret: str, dry_run: bool = False):
         self.base = base_url.rstrip("/")
+        self.dry_run = dry_run
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {secret}",
@@ -128,6 +129,9 @@ class ClashAPI:
         切换代理组选中节点
         PUT /proxies/{group_name}  body: {"name": "节点名"}
         """
+        if self.dry_run:
+            log(f"  [DRY-RUN] 将切换 {group_name} → {proxy_name}")
+            return True
         return self._put(f"/proxies/{group_name}", {"name": proxy_name})
 
 
@@ -194,9 +198,9 @@ def find_selectable_groups(api: ClashAPI) -> list[str]:
     return selectable
 
 
-def main():
+def main(dry_run: bool = False):
     """主循环"""
-    api = ClashAPI(API_BASE, API_SECRET)
+    api = ClashAPI(API_BASE, API_SECRET, dry_run=dry_run)
 
     running = True
 
@@ -285,4 +289,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    dry = "--dry-run" in sys.argv
+    if dry:
+        log("*** DRY-RUN 模式：只检测不切换 ***")
+    main(dry_run=dry)
