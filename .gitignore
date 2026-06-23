@@ -1,0 +1,12 @@
+# Clash Verge app
+Clash Verge/
+
+# Windows shortcuts
+*.lnk
+
+# Runtime state
+proxy-memory.json
+
+# Python
+__pycache__/
+*.pyc
