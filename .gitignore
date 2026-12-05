@@ -5,8 +5,16 @@ Clash Verge/
 *.lnk
 
 # Runtime state
+proxy-watchdog.secret
 proxy-memory.json
+proxy-watchdog.log
+proxy-watchdog.log.1
+proxy-watchdog.heartbeat
 
 # Python
 __pycache__/
 *.pyc
+
+# Local tools and caches
+.workbuddy/
+Cacheuv/
