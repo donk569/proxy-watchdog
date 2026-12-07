@@ -63,8 +63,8 @@ class WatchdogWindow:
                                        style="Start.Control.TButton")
         self.start_button.pack(side="right")
 
-        limit, interval = watchdog["LATENCY_LIMIT"], watchdog["CHECK_INTERVAL"]
-        policy = f"日本优先  ·  切换阈值 {limit} ms  ·  常规检查 {interval} 秒"
+        interval = watchdog["CHECK_INTERVAL"]
+        policy = f"最低延迟优先  ·  全组分批轮测  ·  常规检查 {interval} 秒"
         tk.Label(page, text=policy, bg=PAGE, fg=MUTED, font=(FONT, 10)).pack(anchor="w", pady=(2, 15))
 
         current = tk.Frame(page, bg=NAVY, padx=18, pady=13)

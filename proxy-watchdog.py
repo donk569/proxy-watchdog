@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Proxy Watchdog — 日本优先的代理自动切换器。
+Proxy Watchdog — 最低实测延迟优先的代理自动切换器。
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ import argparse
 import concurrent.futures
 import json
 import os
-import re
 import signal
 import socket
 import sys
@@ -38,15 +37,11 @@ if API_SECRET is None:
         API_SECRET = ""
 
 CHECK_INTERVAL = 5           # 正常情况下每轮开始的目标间隔（秒）
-LATENCY_LIMIT = 120          # 当前节点超过此延迟时回退，日本节点低于此值时可切回
 SAMPLES = 3                  # 当前节点采样次数（要准）
-JAPAN_BATCH = 6              # 正常使用非日本节点时，每轮轮测的日本节点数
 SAMPLE_GAP = 0.1             # 同一节点两次采样间隔（秒），避免连续请求互相干扰
 MIN_SAMPLES = 2              # 至少成功几次才算可用
-JAPAN_NAME = re.compile(r"🇯🇵|日本|(?<![a-z])(?:japan|jp)(?![a-z])", re.IGNORECASE)
 TEST_TIMEOUT = 2000          # 单次测速超时（毫秒），超时快速失败不死等
 MAX_WORKERS = 3              # 并发数：实测 2-3 最稳，更高会互相争抢制造假超时
-RELIEF_GAIN = 40              # 无达标候选时，允许提前切一次到至少快 40 ms 的节点
 FOLLOW_SYSTEM_PROXY = False  # 是否跟随 Windows 系统代理开关（TUN 模式请保持 False）
 MANAGED_GROUPS: list[str] = []   # 留空 = 自动发现；如 ["🚀节点选择"] 可强制指定
 TEST_URL = "https://www.gstatic.com/generate_204"
@@ -192,10 +187,15 @@ class ClashAPI:
         values.sort()
         return values[len(values) // 2]
 
-    def test_nodes(self, names: list[str], stop: threading.Event) -> dict[str, int | None]:
-        """低并发初测。需要切换时，再复测领先的候选。"""
+    def test_nodes(
+        self, names: list[str], stop: threading.Event, *, current: str | None = None,
+    ) -> dict[str, int | None]:
+        """并行测当前节点和候选，当前节点使用多次采样。"""
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futures = {name: pool.submit(self.measure, name, stop=stop) for name in names}
+            futures = {
+                name: pool.submit(self.measure, name, SAMPLES if name == current else 1, stop=stop)
+                for name in names
+            }
             return {name: future.result() for name, future in futures.items()}
 
 
@@ -245,10 +245,6 @@ def find_managed_groups(proxies: dict) -> list[dict]:
     return groups
 
 
-def is_japan(name: str) -> bool:
-    return JAPAN_NAME.search(name) is not None
-
-
 def history_delay(proxy: dict) -> int | None:
     """优先用同一测速地址的最近记录给候选排序。"""
     history = (proxy.get("extra") or {}).get(TEST_URL, {}).get("history")
@@ -260,30 +256,45 @@ def history_delay(proxy: dict) -> int | None:
 
 
 @dataclass
-class FallbackScan:
+class ScanQueue:
     members: frozenset[str]
-    current: str
-    pending: deque[str]
-    delays: dict[str, int | None] = field(default_factory=dict)
-    relief_used: bool = False
+    pending: deque[str] = field(default_factory=deque)
+
+    def next_batch(self, nodes: list[str], current: str, proxies: dict) -> list[str]:
+        history = {node: history_delay(proxies.get(node, {})) for node in nodes if node != current}
+        if current in self.pending:
+            self.pending.remove(current)
+        if not self.pending:
+            self.pending.extend(sorted(history, key=lambda node: history[node] or sys.maxsize))
+
+        # 复查一个有潜力的备选，同时让其余位置持续覆盖队列中的节点。
+        favorite = min((node for node in history if history[node] is not None),
+                       key=history.__getitem__, default=None)
+        candidates = []
+        if favorite is not None:
+            candidates.append(favorite)
+            if favorite in self.pending:
+                self.pending.remove(favorite)
+        while self.pending and len(candidates) < MAX_WORKERS:
+            candidates.append(self.pending.popleft())
+        return candidates
 
 
 def confirm_best(
     api: ClashAPI, delays: dict[str, int | None], ceiling: float, stop: threading.Event,
 ) -> tuple[str, int] | None:
-    """以两次测速的较高值排名。初测已经慢于领先值的候选无需复测。"""
-    best = None
-    ranked = sorted((delay, node) for node, delay in delays.items() if delay is not None)
-    for first, node in ranked:
-        if first >= ceiling or stop.wait(SAMPLE_GAP):
-            break
-        second = api.test_delay(node)
+    """只复测初测快于当前节点的候选，按两次测速的较高值排名。"""
+    contenders = [node for node, delay in delays.items() if delay is not None and delay < ceiling]
+    if not contenders or stop.wait(SAMPLE_GAP):
+        return None
+    qualified: list[tuple[str, int]] = []
+    for node, second in api.test_nodes(contenders, stop).items():
+        first = delays[node]
         delay = max(first, second) if second is not None else None
         delays[node] = delay
         if delay is not None and delay < ceiling:
-            best = (node, delay)
-            ceiling = delay
-    return best
+            qualified.append((node, delay))
+    return min(qualified, key=lambda item: item[1], default=None)
 
 
 def write_heartbeat(status: str, detail: dict | None = None):
@@ -332,105 +343,52 @@ def acquire_single_instance() -> socket.socket | None:
 
 
 def check_group(
-    api, group, proxies, group_names, stop, japan_offsets, logger, report, dry_run, fallback_scans,
+    api, group, proxies, group_names, stop, logger, report, dry_run, scans: dict[str, ScanQueue],
 ):
     name = group["name"]
     current = group["now"]
-    nodes = [n for n in dict.fromkeys(group["all"])
-             if n not in group_names and n not in ("DIRECT", "REJECT")]
-    current_delay = api.measure(current, SAMPLES, stop=stop)
+    nodes = [node for node in dict.fromkeys(group["all"])
+             if node not in group_names and node not in ("DIRECT", "REJECT")]
+    members = frozenset(nodes)
+    scan = scans.get(name)
+    if scan is None or scan.members != members:
+        scan = ScanQueue(members)
+        scans[name] = scan
+    candidates = scan.next_batch(nodes, current, proxies)
+
+    measured = api.test_nodes([current, *candidates], stop, current=current)
     if stop.is_set():
         return current, {}
+    current_delay = measured.pop(current)
+    stage = f"本批测速 {len(candidates)} 个候选，另有 {len(scan.pending)} 个待轮测"
+    logger.log(f"[{name}] 当前 {current} · {fmt_delay(current_delay)} · {stage}")
+    report("运行中", name, current, current_delay, stage)
 
-    delays = {current: current_delay}
-    logger.log(f"[{name}] 当前 {current} · {fmt_delay(current_delay)}")
-    report("运行中", name, current, current_delay, "检查当前节点")
-
-    degraded = current_delay is None or current_delay > LATENCY_LIMIT
-    scan = None
-    if degraded:
-        members = frozenset(nodes)
-        scan = fallback_scans.get(name)
-        if scan is None or scan.members != members or scan.current != current:
-            ranked = sorted(
-                (node for node in nodes if node != current),
-                key=lambda node: history_delay(proxies.get(node, {})) or sys.maxsize,
-            )
-            scan = FallbackScan(members, current, deque(ranked))
-            fallback_scans[name] = scan
-        candidates = [scan.pending.popleft() for _ in range(min(MAX_WORKERS, len(scan.pending)))]
-        ceiling = current_delay if current_delay is not None else float("inf")
-        if scan.pending and current_delay is not None:
-            relief_ceiling = current_delay - RELIEF_GAIN + 1 if not scan.relief_used else 0
-            ceiling = max(LATENCY_LIMIT + 1, relief_ceiling)
-        reason = "当前节点超时" if current_delay is None else f"当前延迟超过 {LATENCY_LIMIT} ms"
-        stage = f"{reason}，复测本批 {len(candidates)} 个候选，另有 {len(scan.pending)} 个待轮测"
-    elif not is_japan(current):
-        japan = [n for n in nodes if is_japan(n)]
-        offset = japan_offsets.get(name, 0) % len(japan) if japan else 0
-        candidates = japan[offset:offset + JAPAN_BATCH]
-        if japan:
-            japan_offsets[name] = (offset + len(candidates)) % len(japan)
-        ceiling = LATENCY_LIMIT
-        reason = f"日本节点复测低于 {LATENCY_LIMIT} ms"
-        stage = f"轮测日本节点 {offset + 1}–{offset + len(candidates)} / {len(japan)}"
-    else:
-        japan_offsets.pop(name, None)
-        logger.log(f"[{name}] 日本节点延迟达标，保持连接")
-        report("运行中", name, current, current_delay, "日本节点延迟达标，保持连接")
-        fallback_scans.pop(name, None)
-        return current, delays
-
-    if not degraded:
-        fallback_scans.pop(name, None)
-    if candidates:
-        logger.log(f"[{name}] {stage}")
-        report("运行中", name, current, current_delay, stage)
-    scanned = api.test_nodes(candidates, stop) if candidates else {}
-    if stop.is_set():
-        return current, delays
-    if scan is not None:
-        scan.delays.update(scanned)
-    final_batch = scan is not None and not scan.pending
-    if final_batch:
-        # 候选已逐轮初测。仅复测可能低于当前节点或领先候选的节点。
-        compared = {node: delay for node, delay in scan.delays.items() if node != current}
-        fallback_scans.pop(name, None)
-    else:
-        compared = scanned
-    best = confirm_best(api, compared, ceiling, stop)
-    if scan is not None:
-        scan.delays.update(compared)
-    delays.update({node: compared[node] for node in scanned})
+    ceiling = current_delay if current_delay is not None else float("inf")
+    best = confirm_best(api, measured, ceiling, stop)
+    delays = {current: current_delay, **measured}
     if stop.is_set():
         return current, delays
 
     if best is None:
-        if scan is not None:
-            if not final_batch:
-                detail = "本批未发现合适的替换节点，下轮继续测速"
-            elif current_delay is None and all(delay is None for delay in compared.values()):
-                detail = "所有节点均无有效测速结果，保持当前节点"
-            else:
-                detail = "全组轮测结束，未测得更快的可用节点"
+        if not candidates:
+            detail = "组内没有其他测速候选"
+        elif current_delay is None:
+            detail = "本批没有通过复测的可用节点，继续轮测"
         else:
-            detail = "本轮无达标日本节点，保持连接" if candidates else "组内无日本候选，保持连接"
+            detail = "本批未发现更快节点，继续轮测"
+        if candidates and not scan.pending:
+            detail = f"本轮全组轮测结束，{detail}"
         logger.log(f"[{name}] {detail}")
         report("运行中", name, current, current_delay, detail)
         return current, delays
 
     target, target_delay = best
-    if scan is not None:
-        if final_batch:
-            reason += "，切换到全组轮测中复测最快的节点"
-        elif target_delay <= LATENCY_LIMIT:
-            reason += "，快速切换到本批复测最快的达标节点"
-        else:
-            reason += "，先切换到更快节点，继续轮测"
+    reason = ("当前节点超时，切换到本批复测最快的可用节点" if current_delay is None else
+              f"本批复测最快，延迟降低 {current_delay - target_delay} ms")
     change = f"{current}（{fmt_delay(current_delay)}） → {target}（{fmt_delay(target_delay)}）"
     logger.log(f"[{name}] 准备切换 · {reason} · {change}")
     if dry_run:
-        fallback_scans.pop(name, None)
         logger.log(f"[{name}] 仅测速预演，保留当前节点")
         report("运行中", name, current, current_delay, f"预演 · {reason}")
         return current, delays
@@ -438,21 +396,13 @@ def check_group(
     if stop.is_set():
         return current, delays
     if latest.get("now") != current or target not in latest.get("all", []):
-        fallback_scans.pop(name, None)
+        scans.pop(name, None)
         logger.log(f"[{name}] 测速期间节点配置已变更，下轮重新检查")
         report("运行中", name, current, current_delay, "节点配置已变更，下轮重新检查")
         return current, delays
     if not api.switch_proxy(name, target):
-        fallback_scans.pop(name, None)
+        scans.pop(name, None)
         raise RuntimeError(f"{name} 切换失败，控制器未确认操作")
-    if scan is not None and not final_batch:
-        if target_delay <= LATENCY_LIMIT:
-            fallback_scans.pop(name, None)
-        else:
-            scan.relief_used = True
-            scan.current = target
-            if current in scan.members:
-                scan.pending.append(current)
     logger.log(f"[{name}] 已切换 · {reason} · {change}")
     report("运行中", name, target, target_delay, reason)
     return target, delays
@@ -480,8 +430,7 @@ def run(
 
     api = ClashAPI(API_BASE, API_SECRET)
     previous_signals = {}
-    japan_offsets: dict[str, int] = {}
-    fallback_scans: dict[str, FallbackScan] = {}
+    scans: dict[str, ScanQueue] = {}
     error_count = 0
 
     def handle_exit(signum, frame):
@@ -492,7 +441,7 @@ def run(
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous_signals[sig] = signal.signal(sig, handle_exit)
 
-        logger.log(f"代理监控已开启 · 日本优先 · 阈值 {LATENCY_LIMIT} ms · 低延迟快速回退")
+        logger.log("代理监控已开启 · 最低延迟优先 · 全组分批轮测")
         report("连接中", detail="正在连接 Clash Verge")
         while not stop.is_set():
             cycle_start = time.monotonic()
@@ -515,8 +464,7 @@ def run(
                         if stop.is_set():
                             break
                         selected, delays = check_group(
-                            api, group, proxies, group_names, stop, japan_offsets,
-                            logger, report, dry_run, fallback_scans,
+                            api, group, proxies, group_names, stop, logger, report, dry_run, scans,
                         )
                         all_delays.update(delays)
                         active_groups[group["name"]] = selected
